@@ -26,7 +26,7 @@ use it only with fits trained in legacy mode.
 - `--ranked_terms`: a candidate-equation CSV with `group`, `inv`, and `term` columns. `--ks` controls the number of terms selected; ranking uses `rank_robust`, then `robust_score`, or otherwise row order. To evaluate one complete equation, supply only its terms and set `--ks` to its term count.
 - The original experimental workbook, located through `sample_file` in `metrics.txt`. Excel loading calculates mid-wall stretch. See the [sample data README](<../1.%20Sample%20data%20and%20pre-processing/README.md>) for workbook structure.
 
-**Excel setup:** the copied script requires `input_mode: excel` in the `HYPERPARAMETERS` section of each specimen's `metrics.txt`, along with a valid `sample_file` path. The current Excel-only trainer does not write `input_mode`; add this metadata entry before evaluation. Use an absolute workbook path or run from the repository root when the recorded path is relative. Without the entry, the upstream script defaults to its legacy data loader.
+**Excel setup:** the script reads `input_mode: excel` and `sample_file` from the `HYPERPARAMETERS` section of each specimen's `metrics.txt`; the training script writes both. Use an absolute workbook path or run from the repository root when the recorded path is relative. Results from older training runs without `input_mode` fall back to the legacy clean-CSV loader, so add `input_mode: excel` to those by hand.
 
 Use Python 3.10 or later with NumPy, pandas, SciPy, and openpyxl; matplotlib is needed for plots. The training environment file has older version pins and has not been validated for this evaluation script.
 

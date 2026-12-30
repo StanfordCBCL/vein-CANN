@@ -2029,8 +2029,11 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
         lines.append("")
         lines.append("# Fixed recruitment parameters (per family):")
         for fam, p in best_params.recruit.items():
+            shape = (f"mu={p['logn_mu']:.6g} sigma={p['logn_sigma']:.6g}"
+                     if p["dist_type"] == "lognormal"
+                     else f"alpha={p['alpha']:.6g} beta={p['beta']:.6g}")
             lines.append(f"#   {fam}: lambda_lb={p['lambda_lb']:.6g} lambda_ub={p['lambda_ub']:.6g} "
-                         f"alpha={p['alpha']:.6g} beta={p['beta']:.6g} tau={p['tau']:.6g} "
+                         f"{shape} tau={p['tau']:.6g} "
                          f"dist={p['dist_type']} shift={p['shift_mode']}")
         lines.append(f"# Fixed dispersion: kappa_f={best_params.kappa_f:.6g}  kappa_s={best_params.kappa_s:.6g}")
         lines.append(f"# Fixed angles (deg): phi_f={math.degrees(best_params.phi_f):.3f}  "

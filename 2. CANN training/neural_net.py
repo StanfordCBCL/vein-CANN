@@ -6,7 +6,9 @@
 #
 # Model: one shared strain-energy function combining invariant-based candidates
 # and Green-strain polynomial terms. Fiber families include trainable helical
-# directions, dispersion, and optional recruitment with per-curve offsets.
+# directions, dispersion, and optional recruitment. Stresses are thin-wall Cauchy
+# stresses sigma = lambda dW/dlambda (--stress_mode cauchy, default); the
+# recruitment onset shift and per-curve offsets are off unless explicitly allowed.
 # The I8 cross-fiber subnet omits logarithmic terms because I8 can be negative.
 #
 # Training supports stress or reconstructed-load objectives, robust residuals,
@@ -1428,6 +1430,25 @@ class FiberRecruitmentLayer(keras.layers.Layer):
         return -3.0 + 4.0 * tf.sigmoid(self.logn_mu_raw)
     def logn_sig(self):
         return 0.05 + 0.55 * tf.sigmoid(self.logn_sig_raw)
+
+    def dist_label(self):
+        """Name of the slack-stretch distribution, for reports and plot titles."""
+        return ("shifted truncated lognormal" if self.dist_type == "lognormal"
+                else "Beta")
+
+    def dist_params_text(self, family_idx, digits=4, unicode=False):
+        """Shape parameters of the distribution actually used by this layer:
+        mu/sigma for lognormal, alpha/beta for Beta."""
+        if self.dist_type == "lognormal":
+            a = float(self.logn_mu().numpy()[family_idx])
+            b = float(self.logn_sig().numpy()[family_idx])
+            na, nb = ("μ", "σ") if unicode else ("mu", "sigma")
+        else:
+            alpha, beta = self.beta_ab()
+            a = float(alpha.numpy()[family_idx])
+            b = float(beta.numpy()[family_idx])
+            na, nb = ("α", "β") if unicode else ("alpha", "beta")
+        return f"{na}={a:.{digits}f} {nb}={b:.{digits}f}"
     def curve_offsets(self):
         """Returns a (n_curves, 4) tensor of bounded lambda_lb offsets, or None."""
         if self.curve_offset_raw is None:
@@ -1881,18 +1902,16 @@ def save_weights_with_recruitment_and_poly(model, Psi_model, outdir, filename='w
         # Fiber recruitment parameters
         for layer in model.layers:
             if isinstance(layer, FiberRecruitmentLayer):
-                f.write("FIBER RECRUITMENT PARAMETERS (BETA SLACK-STRETCH DISTRIBUTION)\n")
+                f.write(f"FIBER RECRUITMENT PARAMETERS ({layer.dist_label().upper()} "
+                        "SLACK-STRETCH DISTRIBUTION)\n")
                 f.write("-"*60 + "\n")
                 lb = layer.lambda_lb().numpy()
                 ub = layer.lambda_ub().numpy()
-                alpha, beta = layer.beta_ab()
                 tau = layer.tau().numpy()
-                alpha = alpha.numpy()
-                beta = beta.numpy()
                 for i, family in enumerate(layer.family_names):
                     f.write(
                         f"{family:>4s}: lambda_lb={lb[i]:.6f}, lambda_ub={ub[i]:.6f}, "
-                        f"alpha={alpha[i]:.6f}, beta={beta[i]:.6f}, tau={tau[i]:.6f}\n"
+                        f"{layer.dist_params_text(i, digits=6)}, tau={tau[i]:.6f}\n"
                     )
                 f.write("\n")
 
@@ -3252,7 +3271,7 @@ def plot_recruitment_curves(model, save_path=None, strain_range=(0, 0.5)):
         
         ax.set_xlabel('Applied Strain (%)', fontsize=11, fontweight='bold')
         ax.set_ylabel('Recruited Stretch λ', fontsize=11, fontweight='bold')
-        ax.set_title(f'{label}\n(α={alpha[idx]:.2f}, β={beta[idx]:.2f}, τ={tau[idx]:.3f})', 
+        ax.set_title(f'{label}\n({recruitment_layer.dist_params_text(idx, digits=2, unicode=True)}, τ={tau[idx]:.3f})',
                     fontsize=12, fontweight='bold')
         ax.grid(True, alpha=0.3, linestyle='--')
         ax.legend(loc='best', fontsize=9)
@@ -3279,7 +3298,8 @@ def plot_recruitment_curves(model, save_path=None, strain_range=(0, 0.5)):
                                        0.0)
         
         ax.plot(strains * 100, recruitment_fraction, color=color, linewidth=2.5, 
-                label=f'{label} (λ_lb={lb[idx]:.3f}, λ_ub={ub[idx]:.3f}, α={alpha[idx]:.2f}, β={beta[idx]:.2f})')
+                label=f'{label} (λ_lb={lb[idx]:.3f}, λ_ub={ub[idx]:.3f}, '
+                      f'{recruitment_layer.dist_params_text(idx, digits=2, unicode=True)})')
     
     ax.axhline(1.0, color='k', linestyle='--', linewidth=1.5, alpha=0.5, label='Full recruitment')
     ax.set_xlabel('Applied Strain (%)', fontsize=12, fontweight='bold')
@@ -3299,7 +3319,7 @@ def plot_recruitment_curves(model, save_path=None, strain_range=(0, 0.5)):
     plt.show()
     
     print("\n" + "="*70)
-    print("FIBER BETA RECRUITMENT SUMMARY")
+    print(f"FIBER RECRUITMENT SUMMARY ({recruitment_layer.dist_label()} slack-stretch)")
     print("="*70)
     for idx, (family, label) in enumerate(zip(fiber_families, labels)):
         lb_strain = (lb[idx] - 1.0) * 100
@@ -3307,7 +3327,7 @@ def plot_recruitment_curves(model, save_path=None, strain_range=(0, 0.5)):
         print(
             f"{label:20s}: λ_lb={lb[idx]:.4f} ({lb_strain:5.2f}% strain), "
             f"λ_ub={ub[idx]:.4f} ({ub_strain:5.2f}% strain), "
-            f"α={alpha[idx]:.3f}, β={beta[idx]:.3f}, τ={tau[idx]:.4f}"
+            f"{recruitment_layer.dist_params_text(idx, digits=3, unicode=True)}, τ={tau[idx]:.4f}"
         )
     print("="*70 + "\n")
 
@@ -3549,17 +3569,14 @@ def save_final_equation_report(model_nn, Psi_model, outdir, threshold=0.001,
 
         if recruit_layer is not None:
             f.write("=" * 60 + "\n")
-            f.write("FIBER RECRUITMENT (Beta slack-stretch)\n")
+            f.write(f"FIBER RECRUITMENT ({recruit_layer.dist_label()} slack-stretch)\n")
             f.write("=" * 60 + "\n")
             lb = recruit_layer.lambda_lb().numpy()
             ub = recruit_layer.lambda_ub().numpy()
-            alpha, beta = recruit_layer.beta_ab()
             tau = recruit_layer.tau().numpy()
-            alpha = alpha.numpy()
-            beta = beta.numpy()
             for i, family in enumerate(recruit_layer.family_names):
                 f.write(f"  {family:>4s}: lb={lb[i]:.4f} ub={ub[i]:.4f} "
-                        f"alpha={alpha[i]:.4f} beta={beta[i]:.4f} tau={tau[i]:.4f}\n")
+                        f"{recruit_layer.dist_params_text(i)} tau={tau[i]:.4f}\n")
             f.write("\n")
 
         f.write("=" * 60 + "\n")
