@@ -61,14 +61,13 @@ from scipy.special import gammaln, erf
 # ---------------------------------------------------------------------------
 # Constants matching the training-code quadrature
 # ---------------------------------------------------------------------------
-QUAD_X = np.array([
-    0.005299, 0.027712, 0.067184, 0.122299, 0.191061, 0.270991,
-    0.359009, 0.451846, 0.546156, 0.638756, 0.726781, 0.807785,
-], dtype=np.float64)
-QUAD_W = np.array([
-    0.013576, 0.031126, 0.047579, 0.062314, 0.074797, 0.084578,
-    0.091322, 0.094827, 0.095038, 0.092045, 0.086079, 0.077500,
-], dtype=np.float64)
+# 12-point Gauss-Legendre rule mapped to [0, 1], exactly as FiberRecruitmentLayer
+# builds it (np.polynomial.legendre.leggauss(12)). The earlier hard-coded arrays were
+# the first 12 nodes of a 16-point rule: they stopped at u = 0.81 and their weights
+# summed to 0.85, so recruitment near lambda_ub was dropped.
+_GL_X, _GL_W = np.polynomial.legendre.leggauss(12)
+QUAD_X = 0.5 * (_GL_X + 1.0)
+QUAD_W = 0.5 * _GL_W
 
 FAMILY_ORDER = ("f", "s", "el", "smc")
 FAMILY_TO_IDX = {n: i for i, n in enumerate(FAMILY_ORDER)}
@@ -1585,8 +1584,10 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
         if had_shift or had_offsets:
             warnings.warn(
                 f"{animal}: the trained fit used a recruitment onset shift and/or per-curve "
-                "offsets. They are switched off here because they are not material "
-                "properties; retrain with --stress_mode cauchy for a consistent start.")
+                "offsets (training-only freedom). They are switched off here because they "
+                "are not material properties: the refit uses one onset per term for every "
+                "protocol, so the original-term reconstruction check will not match the "
+                "trained network exactly.")
     else:
         print("  stress_mode: legacy (2 dW/dC_ii with per-direction stress scale)")
     if force_dist_type and force_dist_type != "as_trained":

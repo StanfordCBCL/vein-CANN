@@ -75,6 +75,9 @@ Both outputs share one energy scale, `energy_scale = max(theta_max, z_max)`, so
 per-curve onset offsets (`--per_curve_recruit`) depend on the test protocol rather than on the
 local deformation, so they are off in this mode; turning them on requires
 `--allow_nonconstitutive_recruitment true`.
+They can be turned on as training-only freedom during discovery: Sobol (step 3) evaluates the
+energies without recruitment, and the step 4 refit always removes them, so the final equation
+uses one onset per term for every protocol.
 
 `--stress_mode legacy` restores the original per-term stress `2 dW/dC_ii`, without the
 incompressibility pressure term or the derivative through recruitment, with a separate stress scale
@@ -89,7 +92,7 @@ For each branch, the script builds `X` with shape `(N, 2)` in the order `[lambda
 
 Jugular vein 106 is included in `1. Sample data and pre-processing/sample data`; the environment file is included in this training folder as `environment.yml`. 
 
-Run from the repository root. By default, `--sample_file` points to the included jugular 106 workbook relative to the script; the `SAMPLE_FILE` environment variable can override it. Supply explicit input and output paths for a reproducible run. The example below adapts the original jugular 106 settings to Excel input and mid-wall stretch; it has not been validated as a reproduction of the previous fit:
+Run from the repository root. By default, `--sample_file` points to the included jugular 106 workbook relative to the script; the `SAMPLE_FILE` environment variable can override it. Supply explicit input and output paths for a reproducible run. The example below adapts the original jugular 106 settings to Excel input and mid-wall stretch:
 
 ```bash
 python "2. CANN training/neural_net.py" \
