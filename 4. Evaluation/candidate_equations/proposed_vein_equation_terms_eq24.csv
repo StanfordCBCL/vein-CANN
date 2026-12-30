@@ -1,0 +1,9 @@
+term_key,group,inv,term,category,rank_sobol,original_inv,rank,equation_symbol,coefficient_symbol,median_eff_norm,median_scale
+invariant | I1 | Linear,invariant,I1,Linear,iso,1.0,,1,c1*(I1-3),c1,1.0,1.0
+invariant | I2 | Linear,invariant,I2,Linear,iso,2.0,,2,c2*(I2-3),c2,1.0,1.0
+invariant | I4f | Cubic,invariant,I4f,Cubic,diagonal_fiber,3.0,,3,cd*(I4f_rec-1)^3,cd,1.0,1.0
+invariant | I4s | Cubic,invariant,I4s,Cubic,diagonal_fiber,4.0,,4,cd*(I4s_rec-1)^3,cd,1.0,1.0
+invariant | I4smc | Cubic,invariant,I4smc,Cubic,circumferential_fiber,5.0,,5,ctheta*(I4smc_rec-1)^3,ctheta,1.0,1.0
+invariant | I4el | Exp linear,invariant,I4el,Exp linear,longitudinal_fiber,6.0,,6,cz*(exp(I4el-1)-1),cz,1.0,1.0
+invariant | I8fs | Exp linear,invariant,I8fs,Exp linear,fiber_coupling,7.0,,7,cd1d2*(exp(I8fs-I8fs0)-1),cd1d2,1.0,1.0
+strain | strain | E_θ·E_z,strain,strain,E_θ·E_z,direction_coupling,8.0,,8,ctz*Etheta*Ez,ctz,1.0,1.0
