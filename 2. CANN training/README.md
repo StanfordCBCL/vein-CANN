@@ -54,9 +54,36 @@ lambda_z = loaded_length / unloaded_length
 
 All radius and thickness values are expressed in the same units before taking the ratio.
 
+### Stress convention (`--stress_mode`)
+
+The measured stresses are thin-wall Cauchy stresses computed from the loaded geometry
+(`sigma_theta = P r_i / h`, `sigma_z = F / (pi h (2 r_i + h))`). With the default
+`--stress_mode cauchy`, the model predicts the same quantity from the strain energy W:
+
+```text
+lambda_r = 1 / (lambda_theta lambda_z)        (incompressible)
+sigma_theta = lambda_theta dW/dlambda_theta    (sigma_rr = 0, pressure eliminated)
+sigma_z     = lambda_z     dW/dlambda_z
+```
+
+The derivative is taken by automatic differentiation through the whole network (invariants,
+dispersion, recruitment and the Green-strain basis), so it is the stress a finite-element solver
+computes from the same W in the large-bulk-modulus limit of a nearly incompressible formulation.
+Both outputs share one energy scale, `energy_scale = max(theta_max, z_max)`, so
+`W [kPa] = energy_scale * W`; it is written to `final_equation.txt`, `metrics.txt` and
+`term_importance.csv` / `active_terms.csv`. The recruitment onset shift (`--recruit_shift`) and the
+per-curve onset offsets (`--per_curve_recruit`) depend on the test protocol rather than on the
+local deformation, so they are off in this mode; turning them on requires
+`--allow_nonconstitutive_recruitment true`.
+
+`--stress_mode legacy` restores the original per-term stress `2 dW/dC_ii`, without the
+incompressibility pressure term or the derivative through recruitment, with a separate stress scale
+per direction, and with the shift and per-curve offsets on by default. It is kept only to reproduce
+earlier fits; W fitted this way is not a material model that a finite-element solver can use.
+
 ### Internal model input/output arrays
 
-For each branch, the script builds `X` with shape `(N, 2)` in the order `[lambda_theta, lambda_z]`, a target stress vector of shape `(N,)`, and curve IDs. The Keras stress model receives four `(N, 1)` arrays: `[lambda_theta, lambda_z, branch_flag, curve_id]`, where the branch flag is `0` for PD and `1` for FL and curve IDs are integers. It returns normalized circumferential and axial stresses; reported physical stresses are recovered using `theta_max` and `z_max`.
+For each branch, the script builds `X` with shape `(N, 2)` in the order `[lambda_theta, lambda_z]`, a target stress vector of shape `(N,)`, and curve IDs. The Keras stress model receives four `(N, 1)` arrays: `[lambda_theta, lambda_z, branch_flag, curve_id]`, where the branch flag is `0` for PD and `1` for FL and curve IDs are integers. It returns normalized circumferential and axial stresses; reported physical stresses are recovered using `theta_max` and `z_max` (in `cauchy` mode both are tied to one `energy_scale`; see above).
 
 ### Requirements and running
 
@@ -74,8 +101,6 @@ python "2. CANN training/neural_net.py" \
   --training_mode normal \
   --epochs 6200 --batch_size 32 \
   --recruit_preset medium --recruit_dist lognormal \
-  --recruit_shift on --shift_mode inverse \
-  --per_curve_recruit on --curve_offset_max 0.30 --curve_offset_l2 5e-4 \
   --curve_weighting equal --circ_weight 2.0 \
   --robust huber --robust_delta 0.5 \
   --theta_tail_gain 1.0 --theta_tail_power 4.0 --theta_tail_stretch_v4 1.65 \
@@ -164,9 +189,11 @@ The reference below lists the options accepted by `parse_args`, including I/O an
 | `--recruit_ub_max`    | `2.3`         | Hard upper bound for learned lambda_ub. Only used when --recruit_preset custom; ignored otherwise.                                                                                                                                                                                        |
 | `--use_recruitment`   | `True`        | Enable the FiberRecruitmentLayer (on/off).                                                                                                                                                                                                                                                |
 | `--recruit_dist`      | `'lognormal'` | Slack-stretch distribution across the fiber population: beta (compact support, flexible shape) or shifted truncated lognormal (right-skewed, harder floor at lambda_lb). Choices: beta, lognormal.                                                                                        |
-| `--recruit_shift`     | `'on'`        | Enable branch-aware lambda_lb shift driven by the held companion stretch (PD samples shift with lambda_z, FL with lambda_theta). Choices: on, off.                                                                                                                                        |
+| `--stress_mode`       | `'cauchy'`    | `cauchy`: thin-wall Cauchy stress `lambda dW/dlambda` by autodiff, one energy scale (FE-consistent). `legacy`: original `2 dW/dC_ii` with per-direction scaling. See "Stress convention".                                                                                               |
+| `--allow_nonconstitutive_recruitment` | `False` | Allow `--recruit_shift on` / `--per_curve_recruit on` in `cauchy` mode.                                                                                                                                                                                                         |
+| `--recruit_shift`     | off (`cauchy`), on (`legacy`) | Enable branch-aware lambda_lb shift driven by the held companion stretch (PD samples shift with lambda_z, FL with lambda_theta). Choices: on, off.                                                                                                                         |
 | `--shift_mode`        | `'inverse'`   | When --recruit_shift on: 'direct' = lambda_lb * companion/ref (higher companion → later recruitment), 'inverse' = lambda_lb * ref/companion (higher companion → earlier recruitment). Choices: direct, inverse.                                                                         |
-| `--per_curve_recruit` | `'on'`        | Enable per-curve learned bounded lambda_lb offsets. Choices: on, off.                                                                                                                                                                                                                     |
+| `--per_curve_recruit` | off (`cauchy`), on (`legacy`) | Enable per-curve learned bounded lambda_lb offsets. Choices: on, off.                                                                                                                                                                                                       |
 | `--curve_offset_max`  | `0.3`         | Max absolute delta lambda_lb per curve when --per_curve_recruit on.                                                                                                                                                                                                                       |
 | `--curve_offset_l2`   | `0.0005`      | L2 regularizer on the raw per-curve offset weights.                                                                                                                                                                                                                                       |
 

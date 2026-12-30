@@ -256,7 +256,8 @@ def discover_animal_csvs(root: Path) -> List[Tuple[str, Path]]:
 def load_observed_coeffs(terms: List[Dict],
                          animal_csvs: List[Tuple[str, Path]]) -> Tuple[np.ndarray, List[str], pd.DataFrame]:
     """Returns
-        coeff_obs: (n_animals, D) signed eff_norm (w_sub * w_ann);
+        coeff_obs: (n_animals, D) signed eff_norm (w_sub * w_ann, times
+                   energy_scale in kPa for --stress_mode cauchy training runs);
                    zero where the term is missing/inactive.
         animal_names: list[str] length n_animals
         df_long:   long-form DataFrame for downstream inspection.
@@ -278,6 +279,13 @@ def load_observed_coeffs(terms: List[Dict],
         df["w_sub"] = pd.to_numeric(df["w_sub"], errors="coerce").fillna(0.0)
         df["w_ann"] = pd.to_numeric(df["w_ann"], errors="coerce").fillna(0.0)
         df["eff_norm"] = df["w_sub"] * df["w_ann"]
+        # Training runs with --stress_mode cauchy store energy_scale (kPa): W_kPa =
+        # energy_scale * W, so the coefficients become comparable across animals.
+        # Legacy runs have no energy_scale and keep the per-animal normalized value.
+        if "energy_scale" in df.columns:
+            es = pd.to_numeric(df["energy_scale"], errors="coerce")
+            if es.notna().all():
+                df["eff_norm"] = df["eff_norm"] * es
         df["key"] = (df["group"].astype(str) + " | "
                      + df["inv"].astype(str) + " | "
                      + df["term"].astype(str))

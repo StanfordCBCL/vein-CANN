@@ -24,8 +24,17 @@ Problem solved per (animal, k):
 where A[:, j] is the stress contribution of unit c_j on term j, and y is the
 stacked measured stress vector (sigma_theta for PD rows, sigma_z for FL rows).
 
-Stress convention (matches the training script's
-stress_calc_with_recruitment_and_poly): sigma_i = 2 * dW/dC_ii, with the chain
+Stress convention (--stress_mode, default "cauchy"):
+  cauchy: thin-walled incompressible Cauchy stress with sigma_rr = 0,
+      sigma_theta = lambda_theta dW/dlambda_theta,  sigma_z = lambda_z dW/dlambda_z,
+    with lambda_r = 1/(lambda_theta lambda_z) and the full derivative through
+    dispersion and recruitment (central differences in stretch). Design columns
+    are in kPa per unit coefficient, so the fitted coefficients are in kPa and W
+    can be used directly in a finite-element solver. The recruitment onset shift
+    and per-curve offsets are switched off (they are not functions of the local
+    deformation). This matches the training script's --stress_mode cauchy.
+  legacy: matches the original training script stress
+stress_calc_with_recruitment_and_poly: sigma_i = 2 * dW/dC_ii, with the chain
 rule through fiber recruitment dropped (dW/dI4_recruited is multiplied by the
 RAW structural-tensor component dI4_raw/dC_ii). Strain-basis contribution adds
 dW/dE_i (the 0.5 dC/dE factor cancels the leading 2).
@@ -1157,6 +1166,82 @@ def compute_strain_basis_scales(E_th: np.ndarray, E_z: np.ndarray) -> Dict[str, 
 # ---------------------------------------------------------------------------
 # Build stress-contribution design column for one selected term
 # ---------------------------------------------------------------------------
+def make_constitutive(params: "AnimalParams") -> None:
+    """Remove the non-constitutive parts of recruitment in place: the onset shift
+    by the companion stretch and the per-curve onset offsets."""
+    for fam in params.recruit:
+        params.recruit[fam]["shift_mode"] = "off"
+    params.curve_offsets = None
+    params._curve_offset_map = {}
+
+
+def _invariant_state(lam_theta, lam_z, params, branch_flag, curve_ids, no_recruit_set):
+    kin = kinematics(lam_theta, lam_z)
+    rfi = raw_fiber_invariants(lam_theta, lam_z, params)
+    rec = {}
+    for raw_key, fam, inv_key in (("I4f_raw", "f", "I4f"), ("I4s_raw", "s", "I4s"),
+                                  ("I4el_raw", "el", "I4el"), ("I4smc_raw", "smc", "I4smc")):
+        if fam in no_recruit_set:
+            rec[inv_key] = rfi[raw_key]
+        else:
+            rec[inv_key] = recruited_invariant(rfi[raw_key], params, fam, lam_theta, lam_z,
+                                               branch_flag, curve_ids)
+    return kin, rfi, rec
+
+
+_INV_ALIAS = {"I4h": "I4f", "I4d": "I4f", "I4z": "I4el", "I4theta": "I4smc"}
+
+
+def psi_value_for_term(group: str, inv: str, term: str, strain_scale: float,
+                       state, w2: float = 1.0) -> np.ndarray:
+    """Energy contribution psi_j at each point for unit coefficient."""
+    kin, rfi, rec = state
+    if group == "strain":
+        return psi_and_derivatives_strain(term, kin["E_theta"], kin["E_z"], strain_scale)[0]
+    if inv == "I1":
+        return psi_and_derivative_invariant(term, kin["I1"] - 3.0, w2=w2)[0]
+    if inv == "I2":
+        return psi_and_derivative_invariant(term, kin["I2"] - 3.0, w2=w2)[0]
+    if inv == "I8fs":
+        return psi_and_derivative_invariant(term, rfi["I8fs"], w2=w2)[0]
+    if inv == "I4diag_pair":
+        return (psi_and_derivative_invariant(term, rec["I4f"] - 1.0, w2=w2)[0]
+                + psi_and_derivative_invariant(term, rec["I4s"] - 1.0, w2=w2)[0])
+    key = _INV_ALIAS.get(inv, inv)
+    if key in rec:
+        return psi_and_derivative_invariant(term, rec[key] - 1.0, w2=w2)[0]
+    raise ValueError(f"Unknown invariant key: {inv!r}")
+
+
+def cauchy_design(terms: Sequence[dict], params: "AnimalParams",
+                  lam_theta: np.ndarray, lam_z: np.ndarray, direction: str,
+                  branch_flag: np.ndarray, curve_ids: np.ndarray,
+                  no_recruit_set=frozenset(), rel_step: float = 1e-6) -> np.ndarray:
+    """Columns lambda_a dpsi_j/dlambda_a (a = theta or z) by central differences
+    in log-stretch: (psi(lambda(1+h)) - psi(lambda(1-h))) / (2h).
+
+    `terms`: dicts with group, inv (already mapped to I4diag_pair if paired),
+    term, scale, w2.
+    """
+    h = float(rel_step)
+    if direction == "theta":
+        sp = _invariant_state(lam_theta * (1 + h), lam_z, params, branch_flag, curve_ids, no_recruit_set)
+        sm = _invariant_state(lam_theta * (1 - h), lam_z, params, branch_flag, curve_ids, no_recruit_set)
+    elif direction == "z":
+        sp = _invariant_state(lam_theta, lam_z * (1 + h), params, branch_flag, curve_ids, no_recruit_set)
+        sm = _invariant_state(lam_theta, lam_z * (1 - h), params, branch_flag, curve_ids, no_recruit_set)
+    else:
+        raise ValueError(direction)
+    cols = []
+    for t in terms:
+        pp = psi_value_for_term(t["group"], t["inv"], t["term"], t["scale"], sp, t["w2"])
+        pm = psi_value_for_term(t["group"], t["inv"], t["term"], t["scale"], sm, t["w2"])
+        cols.append((pp - pm) / (2.0 * h))
+    if not cols:
+        return np.zeros((lam_theta.size, 0))
+    return np.column_stack(cols)
+
+
 def stress_column_for_term(group: str, inv: str, term: str,
                            strain_scale: float,
                            kin_pd: Dict[str, np.ndarray], rfi_pd: Dict[str, np.ndarray],
@@ -1458,7 +1543,8 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
                    exp_coeff_hi: float = 5.0,
                    exp_coeff_invariants: Optional[List[str]] = None,
                    no_recruit_families: Optional[List[str]] = None,
-                   pair_diagonal_families: bool = False) -> Tuple[List[dict], List[dict], List[dict]]:
+                   pair_diagonal_families: bool = False,
+                   stress_mode: str = "cauchy") -> Tuple[List[dict], List[dict], List[dict]]:
     # Families for which the recruitment integral is skipped. Under phi_el=90
     # and kappa_el=0, bypassing recruitment for 'el' makes I4el = lambda_z^2,
     # equivalent to the unrecruited raw axial strain.
@@ -1491,6 +1577,18 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
                   f"{initial_guess_csv} - using trained-folder values")
     if pair_diagonal_families:
         enforce_paired_diagonal_families(params)
+    if stress_mode == "cauchy":
+        had_shift = any(r.get("shift_mode", "off") != "off" for r in params.recruit.values())
+        had_offsets = params.curve_offsets is not None and not params.curve_offsets.empty
+        make_constitutive(params)
+        print("  stress_mode: cauchy (thin-wall Cauchy stress, coefficients in kPa)")
+        if had_shift or had_offsets:
+            warnings.warn(
+                f"{animal}: the trained fit used a recruitment onset shift and/or per-curve "
+                "offsets. They are switched off here because they are not material "
+                "properties; retrain with --stress_mode cauchy for a consistent start.")
+    else:
+        print("  stress_mode: legacy (2 dW/dC_ii with per-direction stress scale)")
     if force_dist_type and force_dist_type != "as_trained":
         _apply_force_dist_type(params, force_dist_type)
         print(f"  force_dist_type: {force_dist_type} "
@@ -1561,6 +1659,10 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
     theta_max = float(np.max(np.abs(sigma_theta_obs))) if n_pd else 1.0
     z_max = float(np.max(np.abs(sigma_z_obs))) if n_fl else 1.0
     print(f"  n_PD: {n_pd}  n_FL: {n_fl}  circ_weight: {circ_weight}")
+    if stress_mode == "cauchy":
+        # Columns are already Cauchy stress per unit coefficient (kPa): no
+        # training-time stress scale, so coefficients come out in kPa.
+        theta_max = z_max = 1.0
     print(f"  stress_scale (theta_max, z_max) = ({theta_max:.3f}, {z_max:.3f}) kPa")
 
     branch_pd = np.zeros(n_pd, dtype=np.float64)
@@ -1577,9 +1679,28 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
     metric_rows: List[dict] = []
     pred_rows: List[dict] = []
 
+    def _cauchy_A(eval_params: AnimalParams, selected: pd.DataFrame):
+        terms = []
+        for _, row in selected.iterrows():
+            inv_j = str(row["inv"])
+            w2_j = (float(eval_params.exp_coeff.get(inv_j, 1.0))
+                    if str(row["group"]).lower() == "invariant" else 1.0)
+            terms.append(dict(
+                group=str(row["group"]),
+                inv=("I4diag_pair" if pair_diagonal_families and inv_j in I4_DIAGONAL_PAIR else inv_j),
+                term=str(row["term"]), scale=float(row["scale"]), w2=w2_j))
+        A_pd = cauchy_design(terms, eval_params, lam_theta_pd, lam_z_pd, "theta",
+                             branch_pd, cid_pd, _no_recruit_set)
+        A_fl = cauchy_design(terms, eval_params, lam_theta_fl, lam_z_fl, "z",
+                             branch_fl, cid_fl, _no_recruit_set)
+        return A_pd, A_fl
+
     def _eval_candidate(eval_params: AnimalParams, selected: pd.DataFrame):
         if pair_diagonal_families:
             enforce_paired_diagonal_families(eval_params)
+        if stress_mode == "cauchy":
+            A_pd, A_fl = _cauchy_A(eval_params, selected)
+            return _solve_candidate(A_pd, A_fl, selected)
         rfi_pd = raw_fiber_invariants(lam_theta_pd, lam_z_pd, eval_params)
         rfi_fl = raw_fiber_invariants(lam_theta_fl, lam_z_fl, eval_params)
         recruited_pd: Dict[str, np.ndarray] = {}
@@ -1630,6 +1751,9 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
 
         A_pd *= theta_max
         A_fl *= z_max
+        return _solve_candidate(A_pd, A_fl, selected)
+
+    def _solve_candidate(A_pd, A_fl, selected):
         A = np.vstack([A_pd, A_fl])
         y = np.concatenate([sigma_theta_obs, sigma_z_obs])
         sw = np.concatenate([np.full(n_pd, circ_weight), np.full(n_fl, 1.0)])
@@ -1658,8 +1782,6 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
             "A": A, "coef": coef, "col_norm": col_norm, "success": success,
             "yhat_pd": yhat_pd, "yhat_fl": yhat_fl, "fm": fm,
             "cond": cond, "rank": rank,
-            "rfi_pd": rfi_pd, "rfi_fl": rfi_fl,
-            "recruited_pd": recruited_pd, "recruited_fl": recruited_fl,
         }
 
     for k in ks:
@@ -1872,6 +1994,7 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
             "animal_params": animal_params_to_dict(best_params),
             "stress_scale": {"theta_max": float(theta_max),
                              "z_max": float(z_max)},
+            "stress_mode": stress_mode,
         }
         (k_dir / "selected_nonlinear_parameters.json").write_text(
             _json.dumps(_state, indent=2, default=str)
@@ -1885,7 +2008,10 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
             "# no_neural_network_used = True",
             "# no_tensorflow_used = True",
             f"# circ_weight = {circ_weight}",
-            f"# derivative_mode = {derivative_mode}",
+            f"# stress_mode = {stress_mode}"
+            + ("  (sigma = lambda dW/dlambda, coefficients in kPa)" if stress_mode == "cauchy"
+               else "  (2 dW/dC_ii x per-direction stress scale)"),
+            f"# derivative_mode = {derivative_mode if stress_mode == 'legacy' else 'central differences in stretch'}",
             f"# lhs_samples = {lhs_samples}",
             f"# lhs_selected_candidate = {lhs_candidate} ({lhs_kind})",
             f"# lhs_objective = {lhs_objective}",
@@ -1929,7 +2055,15 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
                 r2_theta=fm.get("R2_theta"), r2_z=fm.get("R2_z"),
             )
 
-    if validate_original_terms:
+    if validate_original_terms and stress_mode == "cauchy":
+        try:
+            _validate_original_cauchy(folder, params, lam_theta_pd, lam_z_pd, lam_theta_fl, lam_z_fl,
+                                      branch_pd, branch_fl, cid_pd, cid_fl, _no_recruit_set,
+                                      recomputed_scales, sigma_theta_obs, sigma_z_obs,
+                                      out_root / animal)
+        except Exception as e:
+            warnings.warn(f"validate_original_terms failed for {animal}: {e}")
+    elif validate_original_terms:
         try:
             rfi_pd = raw_fiber_invariants(lam_theta_pd, lam_z_pd, params)
             rfi_fl = raw_fiber_invariants(lam_theta_fl, lam_z_fl, params)
@@ -1957,6 +2091,47 @@ def process_animal(folder: Path, animal: str, ranked: pd.DataFrame, ks: List[int
             warnings.warn(f"validate_original_terms failed for {animal}: {e}")
 
     return coef_rows, metric_rows, pred_rows
+
+
+def _validate_original_cauchy(folder: Path, params: AnimalParams,
+                              lt_pd, lz_pd, lt_fl, lz_fl, br_pd, br_fl, cid_pd, cid_fl,
+                              no_recruit_set, recomputed_scales,
+                              sigma_theta_obs, sigma_z_obs, out_dir: Path):
+    """stress_mode cauchy: rebuild the trained network's stress from active_terms.csv
+    (c_j = w_sub * w_ann * energy_scale, in kPa) with the same Cauchy columns used in
+    the refit. Should reproduce the trained fit (up to the trained per-term w2 = 1)."""
+    at_path = folder / "active_terms.csv"
+    if not at_path.exists():
+        warnings.warn(f"{at_path} not found; skipping validate_original_terms.")
+        return
+    at = pd.read_csv(at_path)
+    if "energy_scale" not in at.columns or not np.isfinite(at["energy_scale"]).all():
+        warnings.warn("active_terms.csv has no energy_scale (legacy training run); "
+                      "skipping the cauchy reconstruction check.")
+        return
+    terms, coefs = [], []
+    for _, row in at.iterrows():
+        # Exponential terms carry w_sub inside the exponent: w_ann (exp(w_sub x) - 1).
+        # Other terms are w_sub * w_ann * basis (xlog terms only approximately so).
+        is_exp = str(row["term"]).lower().startswith("exp")
+        w_sub, w_ann = float(row["w_sub"]), float(row["w_ann"])
+        c = (w_ann if is_exp else w_sub * w_ann) * float(row["energy_scale"])
+        if abs(c) < 1e-12:
+            continue
+        scale = recomputed_scales.get(row["term"], 1.0) if row["group"] == "strain" else 1.0
+        terms.append(dict(group=str(row["group"]), inv=str(row["inv"]), term=str(row["term"]),
+                          scale=float(scale), w2=(w_sub if is_exp else 1.0)))
+        coefs.append(c)
+    coefs = np.asarray(coefs)
+    sigma_t = cauchy_design(terms, params, lt_pd, lz_pd, "theta", br_pd, cid_pd, no_recruit_set) @ coefs
+    sigma_z = cauchy_design(terms, params, lt_fl, lz_fl, "z", br_fl, cid_fl, no_recruit_set) @ coefs
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "branch": ["PD"] * sigma_t.size + ["FL"] * sigma_z.size,
+        "sigma_obs_kPa": np.concatenate([sigma_theta_obs, sigma_z_obs]),
+        "sigma_recon_kPa": np.concatenate([sigma_t, sigma_z]),
+        "residual_kPa": np.concatenate([sigma_theta_obs - sigma_t, sigma_z_obs - sigma_z]),
+    }).to_csv(out_dir / "original_term_reconstruction_check.csv", index=False)
 
 
 def _validate_original(folder: Path, animal: str, params: AnimalParams,
@@ -2213,6 +2388,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--derivative_mode", choices=["analytic", "finite_difference"],
                    default="finite_difference")
     p.add_argument("--fd_eps", type=float, default=1e-5)
+    p.add_argument("--stress_mode", choices=["cauchy", "legacy"], default="cauchy",
+                   help="cauchy (default): thin-wall incompressible Cauchy stress, "
+                        "sigma = lambda dW/dlambda, coefficients in kPa, recruitment "
+                        "shift and per-curve offsets off. legacy: the original "
+                        "2 dW/dC_ii stress with per-direction scaling.")
     p.add_argument("--animal_data_map", type=Path, default=None)
     p.add_argument("--exclude_path_substrings", type=str, nargs="*", default=None,
                    help="Skip discovered animal folders whose path contains any "
@@ -2378,6 +2558,7 @@ def main(argv=None) -> int:
                 exp_coeff_invariants=args.exp_coeff_invariants,
                 no_recruit_families=args.no_recruit_families,
                 pair_diagonal_families=bool(args.pair_diagonal_families),
+                stress_mode=args.stress_mode,
             )
         except Exception as e:
             warnings.warn(f"Animal {animal} failed: {type(e).__name__}: {e}")

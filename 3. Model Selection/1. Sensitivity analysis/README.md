@@ -77,7 +77,11 @@ Each `active_terms.csv` must contain these columns:
 | `w_ann` | Weight in the shared strain-energy layer |
 
 The observed coefficient used for cohort-derived bounds is
-`w_sub * w_ann`. Missing catalogue terms are assigned zero for that specimen.
+`w_sub * w_ann`. Missing catalogue terms are assigned zero for that specimen. For training runs made with
+`--stress_mode cauchy`, `active_terms.csv` also has an `energy_scale` column (kPa) and the observed
+coefficient is `w_sub * w_ann * energy_scale`, so coefficients are in the same unit across specimens.
+Legacy runs have no `energy_scale` and keep the per-specimen normalized value. The Sobol analysis
+itself works on energy values, not stresses, so it does not depend on the stress convention.
 Use training runs with the same candidate library and strain-basis settings in
 one cohort. In particular, `--poly_n_terms` and
 `--poly-include-linear`/`--no-poly-include-linear` must match training.

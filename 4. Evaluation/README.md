@@ -6,6 +6,20 @@
 
 For each specimen and candidate equation, Latin hypercube sampling explores nonlinear recruitment, fiber-angle, dispersion, and exponential-curvature parameters. Each nonlinear candidate defines a stress-basis matrix; weighted nonnegative least squares (NNLS) determines its linear coefficients. The best candidate can then initialize bounded L-BFGS-B refinement, with NNLS solved again at each nonlinear evaluation. This uses NumPy/SciPy and does not retrain a neural network.
 
+## Stress convention (`--stress_mode`)
+
+The default, `cauchy`, matches the training script's `--stress_mode cauchy`: each design column is
+the thin-wall incompressible Cauchy stress of one term, `lambda_theta dpsi_j/dlambda_theta` (PD rows)
+or `lambda_z dpsi_j/dlambda_z` (FL rows), with `lambda_r = 1/(lambda_theta lambda_z)` and the full
+derivative through dispersion and recruitment (central differences in stretch). No stress scale is
+applied, so the fitted coefficients are in kPa and the fitted W can be used directly in a
+finite-element solver. The recruitment onset shift and per-curve offsets are switched off (with a
+warning if the training run used them). `--validate_original_terms` rebuilds the trained network's
+stress from `active_terms.csv` with the same columns, as a consistency check.
+
+`--stress_mode legacy` keeps the original columns `2 dpsi_j/dC_ii` scaled by `theta_max` / `z_max`;
+use it only with fits trained in legacy mode.
+
 ## Required inputs
 
 - `--animal_root`: a saved CANN results folder or a root containing specimen results. Keep `metrics.txt`, `learned_recruitment.csv`, `final_equation.txt`, and `trained_weights.txt` together, plus `learned_curve_offsets.csv` when available.
@@ -48,4 +62,4 @@ python "4. Evaluation/pure_sedf_nnls_refit_per_animal_fung.py" \
 | `pure_nnls_summary_all_animals.csv`                 | Combined fit statistics across specimens and term counts.                                       |
 | Fit figures                                           | Stress-stretch plots when `--make_plots` is enabled.                                          |
 
-Use a separate `--out_root` for each candidate equation. The script retains the upstream stress/derivative conventions; copying it does not validate those conventions or reproduce a published fit.
+Use a separate `--out_root` for each candidate equation. `selected_nonlinear_parameters.json` and `final_equation_pure_nnls.txt` record the `stress_mode`; in `cauchy` mode the stored stress scales are 1 and the coefficients are in kPa.

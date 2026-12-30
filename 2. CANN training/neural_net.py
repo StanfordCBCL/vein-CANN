@@ -1249,6 +1249,25 @@ class MinStretchConstraint(tf.keras.constraints.Constraint):
     def get_config(self):
         return {'min_value': self.min_value}
 
+class FixedOutputScale(keras.layers.Layer):
+    """Multiplies its input by a fixed, non-trainable scalar.
+
+    Used in stress_mode='cauchy' so the energy W is measured in one unit for both
+    directions (W_kPa = energy_scale * W). The training targets stay normalized per
+    direction (sigma_theta / theta_max, sigma_z / z_max), so each output is
+    multiplied by energy_scale / theta_max or energy_scale / z_max. The factor is set
+    in Compile_and_fit_joint once theta_max and z_max are known.
+    """
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.factor = self.add_weight(name="factor", shape=(),
+                                      initializer=tf.keras.initializers.Constant(1.0),
+                                      dtype=tf.float32, trainable=False)
+
+    def call(self, x):
+        return x * self.factor
+
+
 class FiberRecruitmentLayer(keras.layers.Layer):
     """
     Applies recruitment to all 4 fiber invariants. v4 supports:
@@ -1645,8 +1664,22 @@ def model_architecture_with_recruitment_and_poly(Psi_model,
                                                  per_curve_offsets=False,
                                                  n_curves=1,
                                                  curve_offset_max=0.30,
-                                                 curve_offset_l2=1e-3):
+                                                 curve_offset_l2=1e-3,
+                                                 stress_mode="cauchy"):
     """Model architecture with one shared CANN energy over invariant and strain bases.
+
+    stress_mode:
+      - "cauchy" (default): thin-walled, incompressible Cauchy stress with sigma_rr = 0,
+            sigma_theta = lambda_theta dW/dlambda_theta,  sigma_z = lambda_z dW/dlambda_z,
+        where W(lambda_theta, lambda_z) uses lambda_r = 1/(lambda_theta lambda_z) and the
+        derivative is taken by automatic differentiation through every layer
+        (invariants, dispersion, recruitment, strain basis). This is the stress a
+        finite-element solver computes from the same W (in the large-bulk-modulus
+        limit of a nearly incompressible formulation). Both outputs share one energy
+        scale (see FixedOutputScale).
+      - "legacy": the original per-term stress 2 dW/dC_ii (no pressure term, no
+        derivative through recruitment, per-direction stress scaling). Kept only to
+        reproduce earlier fits.
 
     v4 adds two optional auxiliary inputs:
       - branch_flag (int per sample; 0 = PD/theta branch, 1 = FL/z branch)
@@ -1733,7 +1766,33 @@ def model_architecture_with_recruitment_and_poly(Psi_model,
     # Psi_model together and compete in one final wx2 layer.
     W_total = Psi_model([I1, I2, I4f, I4s, I4el, I4smc, I8fs_tape, E_theta, E_z])[0]
 
-    # Compute derivatives for stress calculation
+    stress_mode = (stress_mode or "cauchy").lower()
+    if stress_mode not in ("cauchy", "legacy"):
+        raise ValueError(f"stress_mode must be 'cauchy' or 'legacy', got {stress_mode!r}")
+
+    if stress_mode == "cauchy":
+        # Full derivative of W with respect to the stretches (through invariants,
+        # dispersion, recruitment and strain basis), then thin-wall Cauchy stress.
+        dWdlt = keras.layers.Lambda(lambda x: myGradient(x[0], x[1]), output_shape=(1,),
+                                    name='dW_dlambda_theta')([W_total, Lambda_theta])
+        dWdlz = keras.layers.Lambda(lambda x: myGradient(x[0], x[1]), output_shape=(1,),
+                                    name='dW_dlambda_z')([W_total, Lambda_z])
+        Stress_theta_raw = keras.layers.Lambda(lambda x: x[0] * x[1], output_shape=(1,),
+                                               name='cauchy_theta')([Lambda_theta, dWdlt])
+        Stress_z_raw = keras.layers.Lambda(lambda x: x[0] * x[1], output_shape=(1,),
+                                           name='cauchy_z')([Lambda_z, dWdlz])
+        Stress_theta = FixedOutputScale(name='out_scale_theta')(Stress_theta_raw)
+        Stress_z = FixedOutputScale(name='out_scale_z')(Stress_z_raw)
+        model_nn = keras.models.Model(
+            inputs=[Lambda_theta, Lambda_z, branch_flag, curve_id],
+            outputs=[Stress_theta, Stress_z],
+        )
+        model_nn.single_network_poly_n_terms = poly_n_terms
+        model_nn.single_network_poly_include_linear = poly_include_linear
+        model_nn.stress_mode = stress_mode
+        return model_nn, Psi_model
+
+    # Compute derivatives for stress calculation (legacy)
     dWdI1 = keras.layers.Lambda(lambda x: myGradient(x[0], x[1]), output_shape=(1,))([W_total, I1])
     dWdI2 = keras.layers.Lambda(lambda x: myGradient(x[0], x[1]), output_shape=(1,))([W_total, I2])
     dWdI4f = keras.layers.Lambda(lambda x: myGradient(x[0], x[1]), output_shape=(1,))([W_total, I4f])
@@ -1760,7 +1819,26 @@ def model_architecture_with_recruitment_and_poly(Psi_model,
     )
     model_nn.single_network_poly_n_terms = poly_n_terms
     model_nn.single_network_poly_include_linear = poly_include_linear
+    model_nn.stress_mode = stress_mode
     return model_nn, Psi_model
+
+
+def set_output_scales(model_nn, theta_max, z_max):
+    """stress_mode='cauchy': one energy scale for both directions.
+
+    energy_scale = max(theta_max, z_max). Outputs are sigma/theta_max and
+    sigma/z_max (as before), so each output gets the fixed factor
+    energy_scale/theta_max or energy_scale/z_max, and W_kPa = energy_scale * W.
+    Returns energy_scale (None in legacy mode).
+    """
+    if getattr(model_nn, 'stress_mode', 'legacy') != 'cauchy':
+        model_nn.energy_scale = None
+        return None
+    S = float(max(theta_max, z_max))
+    model_nn.get_layer('out_scale_theta').factor.assign(S / float(theta_max))
+    model_nn.get_layer('out_scale_z').factor.assign(S / float(z_max))
+    model_nn.energy_scale = S
+    return S
 
 
 def _zeros_branch_curve(n):
@@ -1956,6 +2034,9 @@ def Compile_and_fit_joint(model_nn,
     print(f"\nNormalization factors:")
     print(f"  Theta max: {theta_max:.4f}")
     print(f"  Z max: {z_max:.4f}")
+    _energy_scale = set_output_scales(model_nn, theta_max, z_max)
+    if _energy_scale is not None:
+        print(f"  Energy scale (cauchy, shared by both directions): {_energy_scale:.4f} kPa")
     
     train_obj6 = None
     if objective == 'obj6':
@@ -3382,6 +3463,13 @@ def save_final_equation_report(model_nn, Psi_model, outdir, threshold=0.001,
 
         objective_label = getattr(args, 'objective', 'obj6') if args is not None else getattr(model_nn, 'objective', 'obj6')
         f.write("Model: vein 4-fiber + I8 + Green-strain single-network CANN (v3 obj6)\n")
+        _sm = getattr(model_nn, 'stress_mode', 'legacy')
+        _es = getattr(model_nn, 'energy_scale', None)
+        f.write(f"  stress_mode    = {_sm}\n")
+        if _es is not None:
+            f.write(f"  energy_scale   = {_es:.6g} kPa  (W in kPa = energy_scale * W below)\n")
+        else:
+            f.write("  energy_scale   = none (legacy per-direction stress scaling)\n")
         if objective_label == 'stress_hybrid_log':
             f.write("  objective      = hybrid normalized stress + log stress residuals\n")
         elif objective_label == 'stress':
@@ -3635,16 +3723,27 @@ def parse_args(argv=None):
                    help="Slack-stretch distribution across the fiber population: "
                         "beta (compact support, flexible shape) or "
                         "shifted truncated lognormal (right-skewed, harder floor at lambda_lb).")
-    p.add_argument("--recruit_shift", choices=["on", "off"], default="on",
+    p.add_argument("--stress_mode", choices=["cauchy", "legacy"], default="cauchy",
+                   help="cauchy (default): thin-wall incompressible Cauchy stress "
+                        "sigma = lambda dW/dlambda by automatic differentiation, one "
+                        "energy scale for both directions; usable in FE. legacy: the "
+                        "original 2 dW/dC_ii stress with per-direction scaling.")
+    p.add_argument("--allow_nonconstitutive_recruitment", type=_str2bool, default=False,
+                   help="In stress_mode cauchy, allow --recruit_shift on / "
+                        "--per_curve_recruit on. Both make the recruitment onset depend "
+                        "on which test a point belongs to, so the fitted W is not a "
+                        "material model. Off by default.")
+    p.add_argument("--recruit_shift", choices=["on", "off"], default=None,
                    help="Enable branch-aware lambda_lb shift driven by the held "
                         "companion stretch (PD samples shift with lambda_z, FL with "
-                        "lambda_theta).")
+                        "lambda_theta). Default: off in stress_mode cauchy, on in legacy.")
     p.add_argument("--shift_mode", choices=["direct", "inverse"], default="inverse",
                    help="When --recruit_shift on: 'direct' = lambda_lb * "
                         "companion/ref (higher companion → later recruitment), 'inverse' = lambda_lb "
                         "* ref/companion (higher companion → earlier recruitment).")
-    p.add_argument("--per_curve_recruit", choices=["on", "off"], default="on",
-                   help="Enable per-curve learned bounded lambda_lb offsets.")
+    p.add_argument("--per_curve_recruit", choices=["on", "off"], default=None,
+                   help="Enable per-curve learned bounded lambda_lb offsets. "
+                        "Default: off in stress_mode cauchy, on in legacy.")
     p.add_argument("--curve_offset_max", type=float, default=0.30,
                    help="Max |delta lambda_lb| per curve when --per_curve_recruit on.")
     p.add_argument("--curve_offset_l2", type=float, default=5e-4,
@@ -3747,7 +3846,26 @@ def parse_args(argv=None):
                         "defaults (lr=1e-3, n_restarts=1, training_mode=normal, "
                         "epochs=500) unless the user explicitly overrode them.")
 
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    resolve_stress_mode_options(args)
+    return args
+
+
+def resolve_stress_mode_options(args):
+    """Fill the recruitment-shift / per-curve defaults from --stress_mode and refuse
+    non-constitutive recruitment in cauchy mode unless explicitly allowed."""
+    default = "off" if args.stress_mode == "cauchy" else "on"
+    if args.recruit_shift is None:
+        args.recruit_shift = default
+    if args.per_curve_recruit is None:
+        args.per_curve_recruit = default
+    if (args.stress_mode == "cauchy" and not args.allow_nonconstitutive_recruitment
+            and (args.recruit_shift == "on" or args.per_curve_recruit == "on")):
+        raise SystemExit(
+            "--stress_mode cauchy: --recruit_shift on and --per_curve_recruit on make the "
+            "recruitment onset depend on the test protocol, so W is not a material model. "
+            "Turn them off, or pass --allow_nonconstitutive_recruitment true.")
+    return args
 
 
 def main(argv=None):
@@ -3932,6 +4050,7 @@ def main(argv=None):
                 n_curves=max(1, len(curve_vocabulary)),
                 curve_offset_max=args.curve_offset_max,
                 curve_offset_l2=args.curve_offset_l2,
+                stress_mode=args.stress_mode,
             )
             initialize_i8fs_terms(Psi_model_local, args.i8fs_init)
             return model_local, Psi_model_local
@@ -4163,6 +4282,11 @@ def main(argv=None):
                 cid_train_pd=cid_train_pd, cid_train_fl=cid_train_fl,
             )
         imp_df = pd.DataFrame(importance)
+        # cauchy mode: W_kPa = energy_scale * W, so w_sub*w_ann*energy_scale is the
+        # coefficient in kPa. Legacy fits have no single energy scale (NaN).
+        _es = getattr(model_nn, 'energy_scale', None)
+        imp_df['stress_mode'] = getattr(model_nn, 'stress_mode', 'legacy')
+        imp_df['energy_scale'] = float(_es) if _es is not None else float('nan')
         imp_df.to_csv(os.path.join(path2saveResults, 'term_importance.csv'), index=False)
         active_mask = imp_df['importance'].abs() >= args.equation_thresh \
             if 'importance' in imp_df.columns else pd.Series([], dtype=bool)
@@ -4297,6 +4421,10 @@ def main(argv=None):
         f.write("\n")
 
         f.write("HYPERPARAMETERS:\n")
+        # The step 4 refit reads input_mode to load the Excel workbook named by sample_file.
+        f.write("  input_mode: excel\n")
+        _es = getattr(model_nn, 'energy_scale', None)
+        f.write(f"  energy_scale: {_es if _es is not None else 'none'}\n")
         for k, v in sorted(vars(args).items()):
             f.write(f"  {k}: {v}\n")
         f.write("\n")
