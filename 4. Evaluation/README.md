@@ -32,7 +32,7 @@ Use Python 3.10 or later with NumPy, pandas, SciPy, and openpyxl; matplotlib is 
 
 ## Example
 
-Run from the repository root. Replace `path/to/...` with existing inputs and adjust `--ks 8` to the candidate's term count; candidate equations and fitted training results are not bundled with this script.
+Run from the repository root. Replace `path/to/...` with existing inputs and adjust `--ks 8` to the candidate's term count; fitted training results are not bundled with this script.
 
 ```bash
 python "4. Evaluation/pure_sedf_nnls_refit_per_animal_fung.py" \
@@ -51,6 +51,31 @@ python "4. Evaluation/pure_sedf_nnls_refit_per_animal_fung.py" \
 ```
 
 `--lhs_samples 4096` evaluates the trained baseline plus 4095 LHS vectors. `I4el` and `I4smc` identify the axial and circumferential curvature contributions. Recruitment, shape, and dispersion bounds include the script's admissibility limits; angles use the trained value ±15° without additional angle-specific clipping. Upper recruitment stretches are adjusted after sampling to remain above lower recruitment stretches. These are the bounds qualifications discussed for this script.
+
+### Equation 24 ("plain cubic", tied diagonal families)
+
+`4. Evaluation/candidate_equations/proposed_vein_equation_terms_eq24.csv` holds the final
+selected equation: isotropic `I1`/`I2` terms, a cubic circumferential term (`I4smc`), a cubic
+diagonal-fiber pair (`I4f`/`I4s`) that shares one coefficient, an exponential-linear axial term
+(`I4el`), an exponential-linear coupling term (`I8fs`), and the `E_theta * E_z` strain-coupling
+term — seven independent linear coefficients across eight energy contributions. `--ks 8` selects
+all eight terms. `--pair_diagonal_families` ties the two diagonal-fiber terms to one shared
+coefficient and opposite-signed fiber angle, matching the paired `cd` in the equation.
+`--no_recruit_families el` fits the axial term directly on `I4el` rather than a recruited
+invariant. `--stress_mode cauchy` (the default) gives linear coefficients directly in kPa.
+
+```bash
+python "4. Evaluation/pure_sedf_nnls_refit_per_animal_fung.py" \
+  --animal_root "path/to/training_results" \
+  --ranked_terms "4. Evaluation/candidate_equations/proposed_vein_equation_terms_eq24.csv" \
+  --out_root "4. Evaluation/refit_results/eq24" \
+  --ks 8 \
+  --lhs_samples 256 --lhs_seed 12345 \
+  --refine_top_k 5 --refine_method L-BFGS-B --refine_maxiter 100 \
+  --stress_mode cauchy \
+  --pair_diagonal_families --no_recruit_families el \
+  --make_plots
+```
 
 ## Outputs
 
